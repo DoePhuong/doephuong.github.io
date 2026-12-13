@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="vi">
+
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>Noise Light - 2 Ô Xanh Đỏ</title>
+    <style>
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+            -webkit-tap-highlight-color: transparent;
+        }
+
+        body {
+            background: #050505;
+            color: #ffffff;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            height: 100dvh;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+
+        /* Thanh điều khiển gọn ở trên cùng */
+        .controls {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 8px 12px;
+            background: #121212;
+            border-bottom: 1px solid #242424;
+            z-index: 10;
+            font-size: 13px;
+        }
+
+        button {
+            background: #2563eb;
+            color: #fff;
+            border: none;
+            border-radius: 8px;
+            padding: 7px 12px;
+            font-size: 13px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+
+        button.active {
+            background: #dc2626;
+        }
+
+        .slider-box {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            flex: 1;
+            max-width: 190px;
+            color: #d4d4d8;
+        }
+
+        input[type="range"] {
+            width: 100%;
+        }
+
+        .status {
+            font-size: 12px;
+            color: #a1a1aa;
+            white-space: nowrap;
+        }
+
+        /* 2 ô phát sáng chính */
+        .stage {
+            flex: 1;
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 10px;
+            padding: 10px;
+            background: #000000;
+        }
+
+        .cell {
+            border-radius: 18px;
+            background: #09090b;
+            border: 1px solid #1c1c21;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-weight: 700;
+            font-size: 16px;
+            letter-spacing: 1px;
+            transition: background-color 0.25s ease, box-shadow 0.25s ease, opacity 0.25s ease;
+        }
+
+        /* Ô Xanh */
+        .cell.green.on {
+            background: #16a34a;
+            box-shadow: 0 0 36px rgba(34, 197, 94, 0.75) inset, 0 0 24px rgba(34, 197, 94, 0.45);
+            color: #052e16;
+        }
+
+        /* Ô Đỏ */
+        .cell.red.on {
+            background: #dc2626;
+            box-shadow: 0 0 36px rgba(239, 68, 68, 0.85) inset, 0 0 28px rgba(239, 68, 68, 0.55);
+            color: #450a0a;
+        }
+
+        .cell:not(.on) {
+            opacity: 0.22;
+            color: #71717a;
+        }
+    </style>
+</head>
+
+<body>
+    <div class="controls">
+        <button id="toggleBtn">Bật Mic</button>
+        <div class="slider-box">
+            <span>Ngưỡng:</span>
+            <input id="thresholdRange" type="range" min="10" max="85" value="35" />
+            <span id="thresholdVal">35</span>
+        </div>
+        <div class="status" id="statusText">Chưa bật</div>
+    </div>
+
+    <div class="stage">
+        <div class="cell green on" id="greenCell">QUIET</div>
+        <div class="cell red" id="redCell">LOUD</div>
+    </div>
+
+    <script>
+        const toggleBtn = document.getElementById("toggleBtn");
+        const thresholdRange = document.getElementById("thresholdRange");
+        const thresholdVal = document.getElementById("thresholdVal");
+        const statusText = document.getElementById("statusText");
+        const greenCell = document.getElementById("greenCell");
+        const redCell = document.getElementById("redCell");
+
+        let audioCtx = null;
+        let analyser = null;
+        let micStream = null;
+        let rafId = null;
+        let isRunning = false;
+
+        // Giá trị làm mượt âm thanh & bộ giữ trạng thái đỏ để chuyển màu êm hơn
+        let smoothLevel = 0;
+        let redHoldUntil = 0;
+
+        thresholdRange.addEventListener("input", () => {
+            thresholdVal.textContent = thresholdRange.value;
+        });
+
+        function setRedState(isRed) {
+            if (isRed) {
+                redCell.classList.add("on");
+                greenCell.classList.remove("on");
+            } else {
+                greenCell.classList.add("on");
+                redCell.classList.remove("on");
+            }
+        }
+
+        function updateLoop() {
+            if (!isRunning || !analyser) return;
+
+            const dataArray = new Uint8Array(analyser.fftSize);
+            analyser.getByteTimeDomainData(dataArray);
+
+            // Tính biên độ dao động trung bình (0 -> 100)
+            let sum = 0;
+            for (let i = 0; i < dataArray.length; i++) {
+                const deviation = Math.abs(dataArray[i] - 128);
+                sum += deviation;
+            }
+            const rawLevel = Math.min(100, (sum / dataArray.length) * 3.2);
+
+            // Làm mượt: lên thì phản ứng nhanh, xuống thì hạ từ từ cho đỡ giật
+            if (rawLevel > smoothLevel) {
+                smoothLevel = smoothLevel * 0.45 + rawLevel * 0.55;
+            } else {
+                smoothLevel = smoothLevel * 0.88 + rawLevel * 0.12;
+            }
+
+            const threshold = Number(thresholdRange.value);
+            const now = performance.now();
+
+            // Khi vượt ngưỡng (ví dụ vỗ tay / nói to), bật đỏ và giữ thêm ~900ms cho mượt
+            if (smoothLevel >= threshold) {
+                redHoldUntil = now + 900;
+            }
+
+            const showRed = now < redHoldUntil;
+            setRedState(showRed);
+
+            statusText.textContent = `Âm: ${Math.round(smoothLevel)}`;
+            rafId = requestAnimationFrame(updateLoop);
+        }
+
+        async function startMic() {
+            try {
+                statusText.textContent = "Đang xin quyền...";
+                micStream = await navigator.mediaDevices.getUserMedia({
+                    audio: {
+                        echoCancellation: false,
+                        noiseSuppression: false,
+                        autoGainControl: true
+                    },
+                    video: false
+                });
+
+                const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+                audioCtx = new AudioContextClass();
+                if (audioCtx.state === "suspended") {
+                    await audioCtx.resume();
+                }
+
+                const source = audioCtx.createMediaStreamSource(micStream);
+                analyser = audioCtx.createAnalyser();
+                analyser.fftSize = 512;
+                source.connect(analyser);
+                isRunning = true;
+                toggleBtn.textContent = "Tắt Mic";
+                toggleBtn.classList.add("active");
+                statusText.textContent = "Đang nghe";
+                updateLoop();
+            } catch (err) {
+                statusText.textContent = "Lỗi mic / HTTPS";
+                alert("Không mở được mic. Trên iPhone, hãy đảm bảo mở trang qua HTTPS và bấm Cho phép dùng Microphone nhé!");
+            }
+        }
+
+        function stopMic() {
+            isRunning = false;
+            if (rafId) cancelAnimationFrame(rafId);
+            if (micStream) {
+                micStream.getTracks().forEach((t) => t.stop());
+                micStream = null;
+            }
+            if (audioCtx) {
+                audioCtx.close();
+                audioCtx = null;
+            }
+            smoothLevel = 0;
+            redHoldUntil = 0;
+            setRedState(false);
+            toggleBtn.textContent = "Bật Mic";
+            toggleBtn.classList.remove("active");
+            statusText.textContent = "Đã tắt";
+        }
+
+        toggleBtn.addEventListener("click", () => {
+            if (!isRunning) {
+                startMic();
+            } else {
+                stopMic();
+            }
+        });
+    </script>
+</body>
+
+</html>
